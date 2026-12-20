@@ -71,3 +71,81 @@ workload:
     - {name: XI, projection: {D: c, C: ci, H: ho + kh, Q: wo}}
     - {name: WD, projection: {D: c, K: kh}}
     - {name: YD, projection: {D: c, C: ci, HO: ho, Q: wo}, output: True}
+
+  # ---- map / reduce operations ----
+  - name: SUBOP        # order-sensitive map: X - TRI
+    map: sub
+    tensor_accesses:
+    - {name: X, projection: {M: m}}
+    - {name: TRI, projection: {M: m}}
+    - {name: SUB, projection: {M: m}, output: True}
+  - name: DIVOP        # order-sensitive map: TRI / X
+    map: div
+    tensor_accesses:
+    - {name: TRI, projection: {M: m}}
+    - {name: X, projection: {M: m}}
+    - {name: DIV, projection: {M: m}, output: True}
+  - name: ADD3         # n-ary map
+    map: add
+    tensor_accesses:
+    - {name: X, projection: {M: m}}
+    - {name: TRI, projection: {M: m}}
+    - {name: SK, projection: {M: m}}
+    - {name: ADD3, projection: {M: m}, output: True}
+  - name: BIAS         # broadcast a lower-rank input; dims in another order than the output
+    map: add
+    tensor_accesses:
+    - {name: A, projection: {M: m, N: n}}
+    - {name: X, projection: {M: m}}
+    - {name: BIAS, projection: {N: n, M: m}, output: True}
+  - name: SHIFT        # offset accesses: X[m+1] - X[m]
+    map: sub
+    tensor_accesses:
+    - {name: X, projection: {M: m + 1}}
+    - {name: X, projection: {M: m}}
+    - {name: SHIFT, projection: {N: m}, output: True}
+  - name: RELU
+    map: relu
+    tensor_accesses:
+    - {name: A, projection: {M: m, N: n}}
+    - {name: RELU, projection: {M: m, N: n}, output: True}
+  - name: SUMSQ        # X . X, then sqrt in a separate Einsum
+    tensor_accesses:
+    - {name: X, projection: {M: m}}
+    - {name: X, projection: {M: m}}
+    - {name: SUMSQ, projection: {}, output: True}
+  - name: NORM
+    map: sqrt
+    tensor_accesses:
+    - {name: SUMSQ, projection: {}}
+    - {name: NORM, projection: {}, output: True}
+  - name: MAXPOOL      # max over a window, non-box space; P[3] sees one point, P[4:] none
+    map: copy
+    reduce: max
+    tensor_accesses:
+    - {name: X, projection: {M: 2 * h + k}}
+    - {name: MP, projection: {P: h}, output: True}
+    iteration_space_shape: [0 <= k < 2]
+  - name: MINNEG       # unary map, then min-reduce
+    map: neg
+    reduce: min
+    tensor_accesses:
+    - {name: A, projection: {M: m, N: n}}
+    - {name: MINNEG, projection: {M: m}, output: True}
+  - name: PRODRED      # prod-reduce to a scalar
+    map: copy
+    reduce: prod
+    tensor_accesses:
+    - {name: W, projection: {K: k}}
+    - {name: PRODRED, projection: {}, output: True}
+  - name: MAXMUL       # max-reduce of a product (map mul, not the einsum/conv path)
+    reduce: max
+    tensor_accesses:
+    - {name: A, projection: {M: m, N: n}}
+    - {name: B, projection: {N: n, K: k}}
+    - {name: MAXMUL, projection: {M: m, K: k}, output: True}
+  - name: SQSUM        # unary map, then sum-reduce (sum of squares with one access)
+    map: square
+    tensor_accesses:
+    - {name: X, projection: {M: m}}
+    - {name: SQSUM, projection: {}, output: True}

@@ -37,6 +37,7 @@ class VerificationReport:
     unchecked: list[str] = field(default_factory=list)
     tensors: dict[str, np.ndarray] = field(default_factory=dict, repr=False)  # engine's results
     paths: dict[str, str] = field(default_factory=dict)  # Einsum -> evaluation path
+    degenerate: list[str] = field(default_factory=list)  # produced tensors all zero or non-finite
 
     @property
     def ok(self) -> bool:
@@ -54,6 +55,9 @@ class VerificationReport:
                      f"{len(self.unchecked)} produced tensors not checked")
         if self.first_failure:
             lines.append(f"first failure: {self.first_failure.tensor} (einsum {self.first_failure.einsum})")
+        if self.degenerate:
+            lines.append(f"warning: {len(self.degenerate)} produced tensors are all zero or non-finite, so "
+                         f"they hide differences in the Einsums before them: {' '.join(self.degenerate)}")
         return "\n".join(lines)
 
 
@@ -110,4 +114,5 @@ def verify(
         TensorCheck(t, e, paths[e], **_compare(tensors[t], expected[t], layout[t][0], rtol, atol))
         for t, e in producer.items() if t in expected
     ]
-    return VerificationReport(checks, [t for t in producer if t not in expected], tensors, paths)
+    degenerate = [t for t in producer if tensors[t].size and (not tensors[t].any() or not np.isfinite(tensors[t]).all())]
+    return VerificationReport(checks, [t for t in producer if t not in expected], tensors, paths, degenerate)

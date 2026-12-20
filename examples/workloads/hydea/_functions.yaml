@@ -29,9 +29,10 @@ Naming rules (see hydea.yaml):
 {{ pj({C: C|lower, H: H|lower, W: W|lower}) }}
 {%- endmacro -%}
 
-{#- OUT[C,H,W] = IN[C,H,W] (op) WT[C]: per-channel bias, BN sub/mul/add. -#}
-{% macro chan_op(name, IN, WT, OUT, C, H, W) %}
+{#- OUT[C,H,W] = IN[C,H,W] (map) WT[C]: per-channel bias (add), BN sub/mul/add. -#}
+{% macro chan_op(name, map, IN, WT, OUT, C, H, W) %}
   - name: {{name}}
+    map: {{map}}
     tensor_accesses:
     - {name: {{IN}}, projection: {{chw(C, H, W)}}}
     - {name: {{WT}}, projection: {{pj({C: C|lower})}}}
@@ -42,6 +43,7 @@ Naming rules (see hydea.yaml):
 {#- OUT[C,H,W] = IN[C,H,W] + IN2[C,H,W] (elementwise, two activations). -#}
 {% macro add(name, IN, IN2, OUT, C, H, W) %}
   - name: {{name}}
+    map: add
     tensor_accesses:
     - {name: {{IN}}, projection: {{chw(C, H, W)}}}
     - {name: {{IN2}}, projection: {{chw(C, H, W)}}}
@@ -51,6 +53,7 @@ Naming rules (see hydea.yaml):
 
 {% macro relu(name, IN, OUT, C, H, W) %}
   - name: {{name}}
+    map: relu
     tensor_accesses:
     - {name: {{IN}}, projection: {{chw(C, H, W)}}}
     - {name: {{OUT}}, projection: {{chw(C, H, W)}}, output: True}
@@ -92,14 +95,14 @@ Naming rules (see hydea.yaml):
 {#- Eval-mode BatchNorm, BS = GAMMA / sqrt(VAR + eps) precomputed:
     OUT = ((IN - MU) * BS) + BETA. Index i distinguishes the two BNs of a DoubleConv. -#}
 {% macro batchnorm(p, i, IN, OUT, C, H, W) %}
-{{ chan_op(p ~ "Conv" ~ i ~ "BNSub", IN, p ~ "MU" ~ i, p ~ "BN" ~ i ~ "Sub", C, H, W) }}
-{{ chan_op(p ~ "Conv" ~ i ~ "BNMul", p ~ "BN" ~ i ~ "Sub", p ~ "BS" ~ i, p ~ "BN" ~ i ~ "Mul", C, H, W) }}
-{{ chan_op(p ~ "Conv" ~ i ~ "BNAdd", p ~ "BN" ~ i ~ "Mul", p ~ "BETA" ~ i, p ~ "BN" ~ i ~ "Add", C, H, W) }}
+{{ chan_op(p ~ "Conv" ~ i ~ "BNSub", "sub", IN, p ~ "MU" ~ i, p ~ "BN" ~ i ~ "Sub", C, H, W) }}
+{{ chan_op(p ~ "Conv" ~ i ~ "BNMul", "mul", p ~ "BN" ~ i ~ "Sub", p ~ "BS" ~ i, p ~ "BN" ~ i ~ "Mul", C, H, W) }}
+{{ chan_op(p ~ "Conv" ~ i ~ "BNAdd", "add", p ~ "BN" ~ i ~ "Mul", p ~ "BETA" ~ i, p ~ "BN" ~ i ~ "Add", C, H, W) }}
 {% endmacro %}
 
 {#- Bias, then BatchNorm, then ReLU, starting from conv i's pre-bias result p~"C{i}M". -#}
 {% macro conv_tail(p, i, OUT, C, H, W) %}
-{{ chan_op(p ~ "Conv" ~ i ~ "Bias", p ~ "C" ~ i ~ "M", p ~ "KB" ~ i, p ~ "C" ~ i, C, H, W) }}
+{{ chan_op(p ~ "Conv" ~ i ~ "Bias", "add", p ~ "C" ~ i ~ "M", p ~ "KB" ~ i, p ~ "C" ~ i, C, H, W) }}
 {{ batchnorm(p, i, p ~ "C" ~ i, p ~ "BN" ~ i ~ "Add", C, H, W) }}
 {{ relu(p ~ "Conv" ~ i ~ "ReLU", p ~ "BN" ~ i ~ "Add", OUT, C, H, W) }}
 {% endmacro %}
@@ -142,6 +145,8 @@ Naming rules (see hydea.yaml):
 {#- 2x2 stride-2 max pool: OUT[C,HD,WD] = max_{kh,kw} IN[C, 2hd+kh, 2wd+kw]. -#}
 {% macro max_pool(name, IN, OUT, C, H, W, HD, WD) %}
   - name: {{name}}
+    map: copy
+    reduce: max
     tensor_accesses:
     - {name: {{IN}}, projection: {{pj({C: C|lower, H: "2 * " ~ HD|lower ~ " + pkh", W: "2 * " ~ WD|lower ~ " + pkw"})}}}
     - {name: {{OUT}}, projection: {{chw(C, HD, WD)}}, output: True}
@@ -167,12 +172,12 @@ Naming rules (see hydea.yaml):
     - {name: {{p}}KT, projection: {{pj({CI: CI|lower, CU: CU|lower, "TKH": "tkh", "TKW": "tkw"})}}}
     - {name: {{p}}CTM, projection: {{pj({CU: CU|lower, HU: "2 * " ~ H|lower ~ " + tkh", WU: "2 * " ~ W|lower ~ " + tkw"})}}, output: True}
     renames: {input: {{IN}}, output: {{p}}CTM, weight: {{p}}KT}
-{{ chan_op(p ~ "TConvBias", p ~ "CTM", p ~ "KTB", p ~ "CT", CU, HU, WU) }}
+{{ chan_op(p ~ "TConvBias", "add", p ~ "CTM", p ~ "KTB", p ~ "CT", CU, HU, WU) }}
 {{ double_conv(p, [SK, p ~ "CT"], OUT, [CS, CU], CM, CO, HU, WU, PHU, PWU, SUF=["S", "U"]) }}
 {% endmacro %}
 
 {#- OutConv(IN[CI,H,W]) -> OUT[CO,H,W]: 1x1 conv plus bias. -#}
 {% macro out_conv(p, IN, OUT, CI, CO, H, W) %}
 {{ conv1x1(p ~ "Mul", IN, p ~ "K", p ~ "M", CI, CO, H, W) }}
-{{ chan_op(p ~ "Bias", p ~ "M", p ~ "KB", OUT, CO, H, W) }}
+{{ chan_op(p ~ "Bias", "add", p ~ "M", p ~ "KB", OUT, CO, H, W) }}
 {% endmacro %}

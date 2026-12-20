@@ -6,14 +6,16 @@ Usage: python scripts/verify_workload.py WORKLOAD.yaml REFERENCE.py [-D VAR=VALU
 REFERENCE.py must define `reference(tensors) -> dict`: it gets the workload's input
 tensors by YAML name (each indexed in its YAML projection's rank order), runs the whole
 sequence, and returns the produced tensors it computes, by YAML name. Those are compared
-against accelforge's evaluation of the Einsums. Inputs are random (--seed).
+against accelforge's evaluation of the Einsums. Inputs are random (--seed); if
+REFERENCE.py also defines `inputs(tensors) -> dict`, it can replace some of them with
+values the reference assumes (e.g. a fixed grid).
 """
 import argparse
 import importlib.util
 from collections import Counter
 
 import accelforge as af
-from accelforge.verify import verify
+from accelforge.verify import random_inputs, verify
 
 
 def main():
@@ -33,7 +35,10 @@ def main():
     spec.loader.exec_module(module)
 
     w = af.Spec.from_yaml(args.workload, jinja_parse_data=jinja).workload
-    report = verify(w, module.reference, seed=args.seed, rtol=args.rtol, atol=args.atol, fast=not args.no_fast)
+    inputs = random_inputs(w, seed=args.seed)
+    if hasattr(module, "inputs"):
+        inputs = module.inputs(inputs)
+    report = verify(w, module.reference, inputs, rtol=args.rtol, atol=args.atol, fast=not args.no_fast)
     print(report)
     print("paths:", dict(Counter(report.paths.values())))
     raise SystemExit(0 if report.ok else 1)

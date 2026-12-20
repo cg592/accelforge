@@ -33,6 +33,7 @@ from accelforge.frontend.renames import (
     rename_list_factory,
 )
 from accelforge.util.exceptions import EvaluationError
+from accelforge.frontend.operations import MapOp, ReduceOp, check_map_inputs
 from accelforge.util._eval_expressions import eval_expression
 from accelforge.util._setexpressions import (
     InvertibleSet,
@@ -465,6 +466,21 @@ class Einsum(EvalableModel):
     and directly place them at the location of the output tensor(s) without any
     computation. If the destination tensor is at the same location, then this is a
     no-op."""
+    map: MapOp = "mul"
+    """
+    Operation that combines the input values at each point of the iteration space, with
+    inputs in tensor_accesses order (e.g., "sub" is the first input minus the second).
+    One of the names in `accelforge.frontend.operations.MAP_OPS`. Each Einsum has one map
+    operation; express a compound computation as a chain of Einsums. Ignored by the
+    mapper; used by functional verification.
+    """
+    reduce: ReduceOp = "sum"
+    """
+    Operation that combines the mapped values that land on the same output element, i.e.,
+    across rank variables that do not index the output. One of the names in
+    `accelforge.frontend.operations.REDUCE_OPS`. Ignored by the mapper; used by
+    functional verification.
+    """
     renames: RenameList[Rename] = RenameList()
     """ Renames of the Einsum. Renames here can be used to rename rank variables or
     tensors. When this Einsum is executed on an architecture, the architecture can use
@@ -503,6 +519,9 @@ class Einsum(EvalableModel):
                     f"with an uppercase letter. Rank names are uppercase (e.g., 'M'); "
                     f"rank variables are lowercase (e.g., 'm')."
                 )
+        n_inputs = sum(not t.output for t in self.tensor_accesses)
+        if (n_inputs or self.map != "mul") and (error := check_map_inputs(self.map, n_inputs)) is not None:
+            raise ValueError(f"Einsum '{self.name}': {error}")
 
     def __init__(self, *args, **kwargs):
         if "renames" in kwargs:

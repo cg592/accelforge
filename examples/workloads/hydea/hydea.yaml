@@ -15,9 +15,9 @@
 #   can't use the same rank for input and output channels.
 # - Up's concat is never built. Its first conv is split as conv(SK) + conv(CT)
 #   because a tensor can't have two producers.
-# - sqrt in RNORM and the eps/sqrt in BatchNorm's scale aren't modeled: RNORM is a
-#   sum-of-squares reduction, and BS = GAMMA / sqrt(VAR + eps) is a precomputed
-#   weight.
+# - Each einsum has one map and one reduce operation (default mul / sum), so compound
+#   steps are chains: RNORM = sqrt(RSS) with RSS = sum of RF^2. BatchNorm's scale
+#   BS = GAMMA / sqrt(VAR + eps) is a precomputed weight.
 {% import "_functions.yaml" as f %}
 {% set GRID_H = GRID_H | default(192) %}
 {% set GRID_W = GRID_W | default(192) %}
@@ -62,18 +62,27 @@ workload:
     - {name: AX, projection: {N: n}, output: True}
     renames: {input: X, output: AX, weight: A}
 
-  - name: RF
+  - name: RF      # B - AX
+    map: sub
     tensor_accesses:
-    - {name: AX, projection: {N: n}}
     - {name: B, projection: {N: n}}
+    - {name: AX, projection: {N: n}}
     - {name: RF, projection: {N: n}, output: True}
     renames: {input: AX, output: RF, weight: B}
 
-  - name: RNORM   # sum of squares (sqrt not modeled)
+  - name: RSS     # sum of squares
+    map: square
     tensor_accesses:
     - {name: RF, projection: {N: n}}
+    - {name: RSS, projection: {}, output: True}
+    renames: {input: RF, output: RSS, weight: Nothing}
+
+  - name: RNORM   # sqrt(RSS)
+    map: sqrt
+    tensor_accesses:
+    - {name: RSS, projection: {}}
     - {name: RNORM, projection: {}, output: True}
-    renames: {input: RF, output: RNORM, weight: Nothing}
+    renames: {input: RSS, output: RNORM, weight: Nothing}
 
   - name: R       # reshape N -> (H0, W0)
     tensor_accesses:
@@ -82,7 +91,8 @@ workload:
     renames: {input: RF, output: R, weight: Nothing}
     is_copy_operation: True
 
-  - name: RN
+  - name: RN      # R / RNORM
+    map: div
     tensor_accesses:
     - {name: R, projection: {H0: h0, W0: w0}}
     - {name: RNORM, projection: {}}
@@ -113,7 +123,7 @@ workload:
   ## ---------------- BranchNet: FFN ----------------
 
 {{ f.conv1x1("FFN0Mul", "OC", "BW0", "FFN0M", "CB5", "CB6", "H0", "W0") }}
-{{ f.chan_op("FFN0Bias", "FFN0M", "BB0", "FFN0", "CB6", "H0", "W0") }}
+{{ f.chan_op("FFN0Bias", "add", "FFN0M", "BB0", "FFN0", "CB6", "H0", "W0") }}
 {{ f.relu("FFN1", "FFN0", "FFN1", "CB6", "H0", "W0") }}
 {{ f.conv1x1("BN", "FFN1", "BW1", "BN", "CB6", "COUT", "H0", "W0") }}
 
@@ -125,10 +135,10 @@ workload:
     - {name: TW0, projection: {CT0: ct0, D: d}}
     - {name: T0M, projection: {CT0: ct0, H0: h0, W0: w0}, output: True}
     renames: {input: G, output: T0M, weight: TW0}
-{{ f.chan_op("T0Bias", "T0M", "TB0", "T0", "CT0", "H0", "W0") }}
+{{ f.chan_op("T0Bias", "add", "T0M", "TB0", "T0", "CT0", "H0", "W0") }}
 {{ f.relu("TR0", "T0", "TR0", "CT0", "H0", "W0") }}
 {{ f.conv1x1("T1Mul", "TR0", "TW1", "T1M", "CT0", "CT1", "H0", "W0") }}
-{{ f.chan_op("T1Bias", "T1M", "TB1", "T1", "CT1", "H0", "W0") }}
+{{ f.chan_op("T1Bias", "add", "T1M", "TB1", "T1", "CT1", "H0", "W0") }}
 {{ f.relu("TR1", "T1", "TR1", "CT1", "H0", "W0") }}
 {{ f.conv1x1("TN", "TR1", "TW2", "TN", "CT1", "COUT", "H0", "W0") }}
 
@@ -171,7 +181,8 @@ workload:
     - {name: QAQ, projection: {}, output: True}
     renames: {input: AQ, output: QAQ, weight: QF}
 
-  - name: ALPHA
+  - name: ALPHA   # RQ / QAQ
+    map: div
     tensor_accesses:
     - {name: RQ, projection: {}}
     - {name: QAQ, projection: {}}
@@ -187,7 +198,8 @@ workload:
     - {name: AQF, projection: {N: n}, output: True}
     renames: {input: QF, output: AQF, weight: ALPHA}
 
-  - name: XN
+  - name: XN      # X + AQF
+    map: add
     tensor_accesses:
     - {name: X, projection: {N: n}}
     - {name: AQF, projection: {N: n}}
