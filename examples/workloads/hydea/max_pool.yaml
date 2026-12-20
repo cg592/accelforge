@@ -10,13 +10,9 @@ workload:
 
   einsums:
 
-  - name: MaxPool
+  - name: MaxPool # stride of 2
     tensor_accesses:
-    - name: IN
-      projection: 
-        CIN: cin 
-        H: 2 * hd + kh 
-        W: 2 * wd + kw 
-    - {name: OUT, projection: [cin, hd, wd], output: True}
+    - {name: IN, projection: {CIN: cin, H: 2 * hd + kh, W: 2 * wd + kw}}
+    - {name: OUT, projection: {CIN: cin, HD: hd, WD: wd}, output: True}
     renames: {input: IN, output: OUT, weight: Nothing}
     iteration_space_shape: [0 <= kh < 2, 0 <= kw < 2]
