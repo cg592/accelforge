@@ -1,0 +1,73 @@
+# Edge cases for accelforge.verify (tests/test_verify.py). Each Einsum is checked
+# against a brute-force per-point evaluator, so these only need to be valid workloads.
+workload:
+  rank_sizes: {M: 7, N: 5, P: 9, K: 3, Q: 12, C: 2, D: 3, H: 10, HO: 4, HT: 9}
+  einsums:
+  - name: TRI          # non-box space: lower-triangular sum
+    tensor_accesses:
+    - {name: A, projection: {M: m, N: n}}
+    - {name: TRI, projection: {M: m}, output: True}
+    iteration_space_shape: [n <= m]
+  - name: FULLCONV     # implicit zero padding: X[p-k] is skipped out of bounds (non-box)
+    tensor_accesses:
+    - {name: X, projection: {M: p - k}}
+    - {name: W, projection: {K: k}}
+    - {name: FC, projection: {P: p}, output: True}
+  - name: SCAT         # output written through h + k (overlapping scatter)
+    tensor_accesses:
+    - {name: X, projection: {M: h}}
+    - {name: W, projection: {K: k}}
+    - {name: SC, projection: {P: h + k}, output: True}
+  - name: TWICE        # same tensor twice, outer product
+    tensor_accesses:
+    - {name: X, projection: {M: i}}
+    - {name: X, projection: {M: j}}
+    - {name: OUTER, projection: {M: i, Q: j}, output: True}
+  - name: REORD        # ranks listed in a different order than the first access; reversal
+    tensor_accesses:
+    - {name: A, projection: {N: n, M: 6 - m}}
+    - {name: RV, projection: {N: n, M: m}, output: True}
+  - name: BCAST        # output-only rank variable
+    tensor_accesses:
+    - {name: TRI, projection: {M: m}}
+    - {name: BC, projection: {M: m, K: k}, output: True}
+  - name: DIAG         # two ranks indexed by the same variable
+    tensor_accesses:
+    - {name: A, projection: {M: d, N: d}}
+    - {name: DG, projection: {}, output: True}
+  - name: SKEW         # non-box via a coupled projection bound: 0 <= m + n < 7
+    tensor_accesses:
+    - {name: A, projection: {M: m + n, N: n}}
+    - {name: SK, projection: {M: m}, output: True}
+  - name: MATMUL       # plain contraction
+    tensor_accesses:
+    - {name: A, projection: {M: m, N: n}}
+    - {name: B, projection: {N: n, K: k}}
+    - {name: AB, projection: {M: m, K: k}, output: True}
+  - name: SUBRANGE     # plain, but the box is a sub-range of A (n < 3)
+    tensor_accesses:
+    - {name: A, projection: {M: m, N: n}}
+    - {name: B, projection: {N: n, K: k}}
+    - {name: AB3, projection: {M: m, K: k}, output: True}
+    iteration_space_shape: [n < 3]
+  - name: CONVSD       # strided, dilated, offset 2D conv with batch and channels
+    tensor_accesses:
+    - {name: XI, projection: {D: b, C: ci, H: 2 * ho + 2 * kh + 1, Q: wo + kw}}
+    - {name: WK, projection: {K: co, C: ci, M: kh, N: kw}}
+    - {name: YO, projection: {HO: ho, D: b, K: co, P: wo}, output: True}
+    iteration_space_shape: [kh < 2, kw < 4, wo < 9, ho < 4]
+  - name: CONV1D       # 1D conv, no channels or batch
+    tensor_accesses:
+    - {name: X, projection: {M: o + k}}
+    - {name: W, projection: {K: k}}
+    - {name: C1, projection: {N: o}, output: True}
+  - name: TCONV        # transposed conv, stride 2 with kernel 3 (overlapping)
+    tensor_accesses:
+    - {name: XT, projection: {C: ci, HO: i}}
+    - {name: WT, projection: {C: ci, D: co, K: k}}
+    - {name: YT, projection: {D: co, HT: 2 * i + k}, output: True}
+  - name: DEPTHWISE    # channel in all three tensors: not a conv match, gather path
+    tensor_accesses:
+    - {name: XI, projection: {D: c, C: ci, H: ho + kh, Q: wo}}
+    - {name: WD, projection: {D: c, K: kh}}
+    - {name: YD, projection: {D: c, C: ci, HO: ho, Q: wo}, output: True}

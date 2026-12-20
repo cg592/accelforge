@@ -38,6 +38,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Functional verification (accelforge.verify): fast paths via torch.einsum / torch convs.
+verify = ["torch"]
 dev = [
     "pytest",
     "pytest-cov",
