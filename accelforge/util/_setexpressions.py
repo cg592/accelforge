@@ -40,7 +40,7 @@ class InvertibleSet(BaseModel, Generic[T]):
             "full_space": list(self.full_space),
             "space_type": self.space_type.__name__,
             "element_to_child_space": self.element_to_child_space,
-            "_bits_per_value": self._bits_per_value,
+            "_bits_per_value": getattr(self, "_bits_per_value", None),
         }
 
     @property
