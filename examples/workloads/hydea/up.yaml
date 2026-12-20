@@ -1,0 +1,7 @@
+workload: 
+  rank_sizes:
+    CIN: 40
+    CU: 40
+    CS: 40
+    CC: 40 
+    

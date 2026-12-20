@@ -1,0 +1,107 @@
+workload:
+  rank_sizes:
+    CIN: 40 
+    CMID: 80
+    COUT: 80
+    H: 1024
+    W: 1024 
+
+  bits_per_value: {All: 32}
+  
+  einsums:
+
+  ## Convolution 0 of DoubleConv
+
+  - name: Conv0Mul
+    tensor_accesses:
+    - name: IN 
+      projection:
+        CIN: cin 
+        H: h + kh - 1 
+        W: w + kw - 1
+    - {name: K0, projection: [cmid, cin, kh, kw]}
+    - {name: C0M, projection: [cmid, h, w], output: True}
+    renames: {input: IN, output: C0M, weight: K0}
+    iteration_space_shape: [0 <= kh < 3, 0 <= kw < 3]
+
+  - name: Conv0Bias
+    tensor_accesses:
+    - {name: C0M, projection: [cmid, h, w]}
+    - {name: KB0, projection: [cmid]}
+    - {name: C0, projection: [cmid, h, w], output: True}
+    renames: {input: C0M, output: C0, weight: KB0}
+
+  - name: Conv0BNSub
+    tensor_accesses:
+    - {name: C0, projection: [cmid, h, w]}
+    - {name: MU0, projection: [cmid]}
+    - {name: BN0Sub, projection: [cmid, h, w], output: True}
+    renames: {input: C0, output: BN0Sub, weight: MU0}
+
+  - name: Conv0BNMul
+    tensor_accesses:
+    - {name: BN0Sub, projection: [cmid, h, w]}
+    - {name: BS0, projection: [cmid]}
+    - {name: BN0Mul, projection: [cmid, h, w], output: True}
+    renames: {input: BN0Sub, output: BN0Mul, weight: BS0}
+
+  - name: Conv0BNAdd
+    tensor_accesses:
+    - {name: BN0Mul, projection: [cmid, h, w]}
+    - {name: BETA0, projection: [cmid]}
+    - {name: BN0Add, projection: [cmid, h, w], output: True}
+    renames: {input: BN0Mul, output: BN0Add, weight: BETA0}
+
+  - name: Conv0ReLU
+    tensor_accesses:
+    - {name: BN0Add, projection: [cmid, h, w]}
+    - {name: R0, projection: [cmid, h, w], output: True}
+    renames: {input: BN0Add, output: R0, weight: Nothing}
+
+  ## Convolution 1 of DoubleConv
+
+  - name: Conv1Mul
+    tensor_accesses:
+    - name: R0 
+      projection:
+        CMID: cmid
+        H: h + kh - 1 
+        W: w + kw - 1
+    - {name: K1, projection: [cout, cmid, kh, kw]}
+    - {name: C1M, projection: [cout, h, w], output: True}
+    renames: {input: R0, output: C1M, weight: K1}
+    iteration_space_shape: [0 <= kh < 3, 0 <= kw < 3]
+
+  - name: Conv1Bias
+    tensor_accesses:
+    - {name: C1M, projection: [cout, h, w]}
+    - {name: KB1, projection: [cout]}
+    - {name: C1, projection: [cout, h, w], output: True}
+    renames: {input: C1M, output: C1, weight: KB1}
+
+  - name: Conv1BNSub
+    tensor_accesses:
+    - {name: C1, projection: [cout, h, w]}
+    - {name: MU1, projection: [cout]}
+    - {name: BN1Sub, projection: [cout, h, w], output: True}
+    renames: {input: C1, output: BN1Sub, weight: MU1}
+
+  - name: Conv1BNMul
+    tensor_accesses:
+    - {name: BN1Sub, projection: [cout, h, w]}
+    - {name: BS1, projection: [cout]}
+    - {name: BN1Mul, projection: [cout, h, w], output: True}
+    renames: {input: BN1Sub, output: BN1Mul, weight: BS1}
+
+  - name: Conv1BNAdd
+    tensor_accesses:
+    - {name: BN1Mul, projection: [cout, h, w]}
+    - {name: BETA1, projection: [cout]}
+    - {name: BN1Add, projection: [cout, h, w], output: True}
+    renames: {input: BN1Mul, output: BN1Add, weight: BETA1}
+
+  - name: Conv1ReLU
+    tensor_accesses:
+    - {name: BN1Add, projection: [cout, h, w]}
+    - {name: R1, projection: [cout, h, w], output: True}
+    renames: {input: BN1Add, output: R1, weight: Nothing}
