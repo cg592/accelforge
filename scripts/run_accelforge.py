@@ -26,10 +26,10 @@ def main(argv=None):
     af.set_n_parallel_jobs(os.cpu_count() // 2, print_message=True)
 
     spec = af.Spec.from_yaml(
-        af.examples.arches.eyeriss,
+        af.examples.arches.eyeriss_like_scaledup,
         workload_yaml,
     )
-    # spec.mapper.metrics = af.mapper.Metrics.LATENCY
+    spec.mapper.metrics = af.mapper.Metrics.LATENCY
     # spec.mapper.max_fused_loops = inf
 
     mapping = spec.map_workload_to_arch()
