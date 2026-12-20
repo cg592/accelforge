@@ -1,0 +1,195 @@
+# One DLSM step of HyDEASolver.dlsm_step (inference), following
+# petibm-hydea/applications/einsums/hydea-einsums.tex. Einsums for repeated blocks
+# (DoubleConv, Down, Up, OutConv) come from the macros in _functions.yaml.
+#
+# Modeling notes:
+# - This is ONE DLSM iteration. The tex's I rank is a sequential recurrence
+#   (X_{i+1} depends on X_i, and the loop stops on a convergence check), which a
+#   rank can't express, so I is dropped. Multiply by num_dlsm for a full round.
+#   TrunkNet only depends on the grid, so it only needs to run once overall.
+# - Rank naming: spatial and channel ranks are named per UNet level (H0..H4,
+#   CB0..CB4, ...) and passed into the macros. Tensors are named per call through
+#   a prefix (DC_, D0_, U3_, ...). See _functions.yaml.
+# - CM{l} is the mid channel rank of the DoubleConvs whose output is on level l.
+#   It has the same size as CB{l}, but it must be a different rank because a conv
+#   can't use the same rank for input and output channels.
+# - Up's concat is never built. Its first conv is split as conv(SK) + conv(CT)
+#   because a tensor can't have two producers.
+# - sqrt in RNORM and the eps/sqrt in BatchNorm's scale aren't modeled: RNORM is a
+#   sum-of-squares reduction, and BS = GAMMA / sqrt(VAR + eps) is a precomputed
+#   weight.
+{% import "_functions.yaml" as f %}
+{% set GRID_H = GRID_H | default(192) %}
+{% set GRID_W = GRID_W | default(192) %}
+{% set C_BASE = C_BASE | default(40) %}
+{% set DEPTH = 4 %}
+{% assert GRID_H % 2**DEPTH == 0 and GRID_W % 2**DEPTH == 0, "Grid must be divisible by 2^4 (UNet depth 4)." %}
+
+workload:
+  rank_sizes:
+    N: {{GRID_H * GRID_W}}   # unknowns, n = h0 * W + w0
+    M: {{GRID_H * GRID_W}}
+    CIN: 1
+    {% for l in range(DEPTH + 1) %}
+    H{{l}}: {{GRID_H // 2**l}}
+    W{{l}}: {{GRID_W // 2**l}}
+    PH{{l}}: {{GRID_H // 2**l + 2}}
+    PW{{l}}: {{GRID_W // 2**l + 2}}
+    CB{{l}}: {{C_BASE * 2**l}}
+    CM{{l}}: {{C_BASE * 2**l}}
+    {% endfor %}
+    CB5: 40    # OutConv channels
+    CB6: 100   # Branch FFN hidden
+    COUT: 200  # Branch/Trunk output (DeepONet basis)
+    D: 2       # Trunk input (x, y)
+    CT0: 100
+    CT1: 100
+    KH: 3      # conv kernel
+    KW: 3
+    TKH: 2     # transposed-conv kernel
+    TKW: 2
+
+  bits_per_value: {All: 32}
+
+  einsums:
+
+  ## ---------------- Residual ----------------
+
+  - name: AX
+    tensor_accesses:
+    - {name: A, projection: {N: n, M: m}}
+    - {name: X, projection: {N: m}}
+    - {name: AX, projection: {N: n}, output: True}
+    renames: {input: X, output: AX, weight: A}
+
+  - name: RF
+    tensor_accesses:
+    - {name: AX, projection: {N: n}}
+    - {name: B, projection: {N: n}}
+    - {name: RF, projection: {N: n}, output: True}
+    renames: {input: AX, output: RF, weight: B}
+
+  - name: RNORM   # sum of squares (sqrt not modeled)
+    tensor_accesses:
+    - {name: RF, projection: {N: n}}
+    - {name: RNORM, projection: {}, output: True}
+    renames: {input: RF, output: RNORM, weight: Nothing}
+
+  - name: R       # reshape N -> (H0, W0)
+    tensor_accesses:
+    - {name: RF, projection: {N: {{GRID_W}} * h0 + w0}}
+    - {name: R, projection: {H0: h0, W0: w0}, output: True}
+    renames: {input: RF, output: R, weight: Nothing}
+    is_copy_operation: True
+
+  - name: RN
+    tensor_accesses:
+    - {name: R, projection: {H0: h0, W0: w0}}
+    - {name: RNORM, projection: {}}
+    - {name: RN, projection: {CIN: cin, H0: h0, W0: w0}, output: True}
+    renames: {input: R, output: RN, weight: RNORM}
+
+  ## ---------------- BranchNet: UNet ----------------
+  # DC lives on level 0. D{l} is Down's output on level l+1. U{l} is Up's output on level l.
+
+{{ f.double_conv("DC_", "RN", "DC", "CIN", "CM0", "CB0", "H0", "W0", "PH0", "PW0") }}
+
+{% for l in range(DEPTH) %}
+{% set a, b = l, l + 1 %}
+{{ f.down("D" ~ l ~ "_", ("DC" if l == 0 else "D" ~ (l - 1)), "D" ~ l,
+          "CB" ~ a, "CM" ~ b, "CB" ~ b,
+          "H" ~ a, "W" ~ a, "H" ~ b, "W" ~ b, "PH" ~ b, "PW" ~ b) }}
+{% endfor %}
+
+{% for l in range(DEPTH - 1, -1, -1) %}
+{% set a, b = l, l + 1 %}
+{{ f.up("U" ~ l ~ "_", ("D" ~ (DEPTH - 1) if l == DEPTH - 1 else "U" ~ b), ("DC" if l == 0 else "D" ~ (l - 1)), "U" ~ l,
+        "CB" ~ b, "CB" ~ a, "CB" ~ a, "CM" ~ a, "CB" ~ a,
+        "H" ~ b, "W" ~ b, "H" ~ a, "W" ~ a, "PH" ~ a, "PW" ~ a) }}
+{% endfor %}
+
+{{ f.out_conv("OC_", "U0", "OC", "CB0", "CB5", "H0", "W0") }}
+
+  ## ---------------- BranchNet: FFN ----------------
+
+{{ f.conv1x1("FFN0Mul", "OC", "BW0", "FFN0M", "CB5", "CB6", "H0", "W0") }}
+{{ f.chan_op("FFN0Bias", "FFN0M", "BB0", "FFN0", "CB6", "H0", "W0") }}
+{{ f.relu("FFN1", "FFN0", "FFN1", "CB6", "H0", "W0") }}
+{{ f.conv1x1("BN", "FFN1", "BW1", "BN", "CB6", "COUT", "H0", "W0") }}
+
+  ## ---------------- TrunkNet (grid-only; G is a precomputed input) ----------------
+
+  - name: T0Mul
+    tensor_accesses:
+    - {name: G, projection: {H0: h0, W0: w0, D: d}}
+    - {name: TW0, projection: {CT0: ct0, D: d}}
+    - {name: T0M, projection: {CT0: ct0, H0: h0, W0: w0}, output: True}
+    renames: {input: G, output: T0M, weight: TW0}
+{{ f.chan_op("T0Bias", "T0M", "TB0", "T0", "CT0", "H0", "W0") }}
+{{ f.relu("TR0", "T0", "TR0", "CT0", "H0", "W0") }}
+{{ f.conv1x1("T1Mul", "TR0", "TW1", "T1M", "CT0", "CT1", "H0", "W0") }}
+{{ f.chan_op("T1Bias", "T1M", "TB1", "T1", "CT1", "H0", "W0") }}
+{{ f.relu("TR1", "T1", "TR1", "CT1", "H0", "W0") }}
+{{ f.conv1x1("TN", "TR1", "TW2", "TN", "CT1", "COUT", "H0", "W0") }}
+
+  ## ---------------- DeepONet combine ----------------
+
+  - name: NN
+    tensor_accesses:
+    - {name: BN, projection: {COUT: cout, H0: h0, W0: w0}}
+    - {name: TN, projection: {COUT: cout, H0: h0, W0: w0}}
+    - {name: NN, projection: {H0: h0, W0: w0}, output: True}
+    renames: {input: BN, output: NN, weight: TN}
+
+  ## ---------------- Scaling factor ----------------
+
+  - name: QF      # reshape (H0, W0) -> N
+    tensor_accesses:
+    - {name: NN, projection: {H0: h0, W0: w0}}
+    - {name: QF, projection: {N: {{GRID_W}} * h0 + w0}, output: True}
+    renames: {input: NN, output: QF, weight: Nothing}
+    is_copy_operation: True
+
+  - name: RQ
+    tensor_accesses:
+    - {name: QF, projection: {N: n}}
+    - {name: RF, projection: {N: n}}
+    - {name: RQ, projection: {}, output: True}
+    renames: {input: QF, output: RQ, weight: RF}
+
+  - name: AQ
+    tensor_accesses:
+    - {name: A, projection: {N: n, M: m}}
+    - {name: QF, projection: {N: m}}
+    - {name: AQ, projection: {N: n}, output: True}
+    renames: {input: QF, output: AQ, weight: A}
+
+  - name: QAQ
+    tensor_accesses:
+    - {name: AQ, projection: {N: n}}
+    - {name: QF, projection: {N: n}}
+    - {name: QAQ, projection: {}, output: True}
+    renames: {input: AQ, output: QAQ, weight: QF}
+
+  - name: ALPHA
+    tensor_accesses:
+    - {name: RQ, projection: {}}
+    - {name: QAQ, projection: {}}
+    - {name: ALPHA, projection: {}, output: True}
+    renames: {input: RQ, output: ALPHA, weight: QAQ}
+
+  ## ---------------- Update solution ----------------
+
+  - name: AQF
+    tensor_accesses:
+    - {name: QF, projection: {N: n}}
+    - {name: ALPHA, projection: {}}
+    - {name: AQF, projection: {N: n}, output: True}
+    renames: {input: QF, output: AQF, weight: ALPHA}
+
+  - name: XN
+    tensor_accesses:
+    - {name: X, projection: {N: n}}
+    - {name: AQF, projection: {N: n}}
+    - {name: XN, projection: {N: n}, output: True}
+    renames: {input: AQF, output: XN, weight: X}

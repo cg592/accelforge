@@ -1,7 +1,29 @@
-workload: 
+# Up(IN[CIN,H,W], SK[CS,HU,WU]) -> R1[COUT,HU,WU]: 2x2 stride-2 transposed conv to CU = CIN/2
+# channels, then DoubleConv(concat(SK, CT)). The concat is never built: conv 0 is split into
+# conv(SK) + conv(CT) (see _functions.yaml).
+{% import "_functions.yaml" as f %}
+{% set H = H | default(512) %}
+{% set W = W | default(512) %}
+{% set CIN = CIN | default(80) %}
+workload:
   rank_sizes:
-    CIN: 40
-    CU: 40
-    CS: 40
-    CC: 40 
-    
+    CIN: {{CIN}}
+    CU: {{CIN // 2}}   # transposed-conv output channels
+    CS: {{CIN // 2}}   # skip-connection channels (CS = CU in the default network)
+    CMID: {{CIN // 2}} # CMID = COUT
+    COUT: {{CIN // 2}}
+    H: {{H}}           # input
+    W: {{W}}
+    HU: {{H * 2}}      # output, equal to the skip connection's size
+    WU: {{W * 2}}
+    PHU: {{H * 2 + 2}}
+    PWU: {{W * 2 + 2}}
+    KH: 3  # conv kernel
+    KW: 3
+    TKH: 2 # transposed-conv kernel
+    TKW: 2
+
+  bits_per_value: {All: 32}
+
+  einsums:
+{{ f.up("", "IN", "SK", "R1", "CIN", "CS", "CU", "CMID", "COUT", "H", "W", "HU", "WU", "PHU", "PWU") }}

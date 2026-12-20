@@ -1,128 +1,22 @@
+# Down(IN[CIN,H,W]) -> R1[COUT,HD,WD]: 2x2 max pool, then DoubleConv. Einsums come from _functions.yaml.
+{% import "_functions.yaml" as f %}
+{% set H = H | default(1024) %}
+{% set W = W | default(1024) %}
 workload:
   rank_sizes:
-    CIN: 40
-    CMID: 80  # CMID = COUT in every DoubleConv
-    COUT: 80
-    H: 1024   # input
-    W: 1024
-    HD: 512   # after 2x2 max pool (stride 2)
-    WD: 512
-    PHD: 514  # padded HD = HD + 2
-    PWD: 514  # padded WD = WD + 2
+    CIN: {{ CIN | default(40) }}
+    CMID: {{ COUT | default(80) }}  # CMID = COUT in every DoubleConv, but it must be a separate rank
+    COUT: {{ COUT | default(80) }}
+    H: {{H}}         # input
+    W: {{W}}
+    HD: {{H // 2}}   # after the 2x2 stride-2 max pool
+    WD: {{W // 2}}
+    PHD: {{H // 2 + 2}}  # padded HD
+    PWD: {{W // 2 + 2}}
+    KH: 3  # conv kernel
+    KW: 3
 
   bits_per_value: {All: 32}
 
   einsums:
-
-  ## Max pooling (2x2, stride 2): H,W -> HD,WD
-
-  - name: MaxPool
-    tensor_accesses:
-    - {name: IN, projection: {CIN: cin, H: 2 * hd + kh, W: 2 * wd + kw}}
-    - {name: MP, projection: {CIN: cin, HD: hd, WD: wd}, output: True}
-    renames: {input: IN, output: MP, weight: Nothing}
-    iteration_space_shape: [0 <= kh < 2, 0 <= kw < 2]
-
-  ## Convolution 0 of DoubleConv
-
-  - name: Conv0Pad
-    tensor_accesses:
-    - {name: MP, projection: {CIN: cin, HD: phd - 1, WD: pwd - 1}}
-    - {name: PMP, projection: {CIN: cin, PHD: phd, PWD: pwd}, output: True}
-    is_copy_operation: True
-    # effectively: iteration_space_shape: [1 <= phd <= HD, 1 <= pwd <= WD]
-    # defaults to zero otherwise (in padded border)
-
-  - name: Conv0Mul
-    tensor_accesses:
-    - {name: PMP, projection: {CIN: cin, PHD: hd + kh, PWD: wd + kw}}
-    - {name: K0, projection: {CMID: cmid, CIN: cin, KH: kh, KW: kw}}
-    - {name: C0M, projection: {CMID: cmid, HD: hd, WD: wd}, output: True}
-    renames: {input: PMP, output: C0M, weight: K0}
-    iteration_space_shape: [0 <= kh < 3, 0 <= kw < 3]
-
-  - name: Conv0Bias
-    tensor_accesses:
-    - {name: C0M, projection: {CMID: cmid, HD: hd, WD: wd}}
-    - {name: KB0, projection: {CMID: cmid}}
-    - {name: C0, projection: {CMID: cmid, HD: hd, WD: wd}, output: True}
-    renames: {input: C0M, output: C0, weight: KB0}
-
-  - name: Conv0BNSub
-    tensor_accesses:
-    - {name: C0, projection: {CMID: cmid, HD: hd, WD: wd}}
-    - {name: MU0, projection: {CMID: cmid}}
-    - {name: BN0Sub, projection: {CMID: cmid, HD: hd, WD: wd}, output: True}
-    renames: {input: C0, output: BN0Sub, weight: MU0}
-
-  - name: Conv0BNMul
-    tensor_accesses:
-    - {name: BN0Sub, projection: {CMID: cmid, HD: hd, WD: wd}}
-    - {name: BS0, projection: {CMID: cmid}}
-    - {name: BN0Mul, projection: {CMID: cmid, HD: hd, WD: wd}, output: True}
-    renames: {input: BN0Sub, output: BN0Mul, weight: BS0}
-
-  - name: Conv0BNAdd
-    tensor_accesses:
-    - {name: BN0Mul, projection: {CMID: cmid, HD: hd, WD: wd}}
-    - {name: BETA0, projection: {CMID: cmid}}
-    - {name: BN0Add, projection: {CMID: cmid, HD: hd, WD: wd}, output: True}
-    renames: {input: BN0Mul, output: BN0Add, weight: BETA0}
-
-  - name: Conv0ReLU
-    tensor_accesses:
-    - {name: BN0Add, projection: {CMID: cmid, HD: hd, WD: wd}}
-    - {name: R0, projection: {CMID: cmid, HD: hd, WD: wd}, output: True}
-    renames: {input: BN0Add, output: R0, weight: Nothing}
-
-  ## Convolution 1 of DoubleConv
-
-  - name: Conv1Pad
-    tensor_accesses:
-    - {name: R0, projection: {CMID: cmid, HD: phd - 1, WD: pwd - 1}}
-    - {name: PR0, projection: {CMID: cmid, PHD: phd, PWD: pwd}, output: True}
-    is_copy_operation: True
-    # effectively: iteration_space_shape: [1 <= phd <= HD, 1 <= pwd <= WD]
-    # defaults to zero otherwise (in padded border)
-
-  - name: Conv1Mul
-    tensor_accesses:
-    - {name: PR0, projection: {CMID: cmid, PHD: hd + kh, PWD: wd + kw}}
-    - {name: K1, projection: {COUT: cout, CMID: cmid, KH: kh, KW: kw}}
-    - {name: C1M, projection: {COUT: cout, HD: hd, WD: wd}, output: True}
-    renames: {input: PR0, output: C1M, weight: K1}
-    iteration_space_shape: [0 <= kh < 3, 0 <= kw < 3]
-
-  - name: Conv1Bias
-    tensor_accesses:
-    - {name: C1M, projection: {COUT: cout, HD: hd, WD: wd}}
-    - {name: KB1, projection: {COUT: cout}}
-    - {name: C1, projection: {COUT: cout, HD: hd, WD: wd}, output: True}
-    renames: {input: C1M, output: C1, weight: KB1}
-
-  - name: Conv1BNSub
-    tensor_accesses:
-    - {name: C1, projection: {COUT: cout, HD: hd, WD: wd}}
-    - {name: MU1, projection: {COUT: cout}}
-    - {name: BN1Sub, projection: {COUT: cout, HD: hd, WD: wd}, output: True}
-    renames: {input: C1, output: BN1Sub, weight: MU1}
-
-  - name: Conv1BNMul
-    tensor_accesses:
-    - {name: BN1Sub, projection: {COUT: cout, HD: hd, WD: wd}}
-    - {name: BS1, projection: {COUT: cout}}
-    - {name: BN1Mul, projection: {COUT: cout, HD: hd, WD: wd}, output: True}
-    renames: {input: BN1Sub, output: BN1Mul, weight: BS1}
-
-  - name: Conv1BNAdd
-    tensor_accesses:
-    - {name: BN1Mul, projection: {COUT: cout, HD: hd, WD: wd}}
-    - {name: BETA1, projection: {COUT: cout}}
-    - {name: BN1Add, projection: {COUT: cout, HD: hd, WD: wd}, output: True}
-    renames: {input: BN1Mul, output: BN1Add, weight: BETA1}
-
-  - name: Conv1ReLU
-    tensor_accesses:
-    - {name: BN1Add, projection: {COUT: cout, HD: hd, WD: wd}}
-    - {name: R1, projection: {COUT: cout, HD: hd, WD: wd}, output: True}
-    renames: {input: BN1Add, output: R1, weight: Nothing}
+{{ f.down("", "IN", "R1", "CIN", "CMID", "COUT", "H", "W", "HD", "WD", "PHD", "PWD") }}

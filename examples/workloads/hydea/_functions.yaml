@@ -1,0 +1,178 @@
+{#-
+Jinja macros for the HyDEA DLSM-step einsums. Import with:
+    {% import "_functions.yaml" as f %}
+and call each macro at column 0 inside `einsums:`. Every macro emits list items
+indented two spaces, which matches `einsums:` written at two-space indent under
+`workload:`.
+
+Naming rules (see hydea.yaml):
+- Every einsum and tensor a macro creates starts with the prefix `p` (for example
+  "D1_"), so every call has its own weights and intermediates. Standalone
+  fragments pass p="".
+- Rank names are never created inside a macro. The caller passes them in, named
+  by UNet level (H0..H4, CB0..CB4, ...) rather than by call. Two calls on the same
+  level therefore share ranks, and a tensor written by one call and read by the
+  next has the same ranks in both einsums.
+- A rank variable is its rank name in lowercase (H3 -> h3, PH3 -> ph3).
+- A conv's input and output channel ranks must be different names, even when
+  they have the same size. That is why DoubleConv takes a separate mid rank CM
+  (CMID = COUT in size, but it is a different rank).
+-#}
+
+{#- Render an ordered {Rank: expr, ...} projection. -#}
+{%- macro pj(d) -%}
+{ {%- for k, v in d.items() -%}{{k}}: {{v}}{{ ", " if not loop.last }}{%- endfor -%} }
+{%- endmacro -%}
+
+{#- {C: c, H: h, W: w} for a channel-by-spatial tensor. -#}
+{%- macro chw(C, H, W) -%}
+{{ pj({C: C|lower, H: H|lower, W: W|lower}) }}
+{%- endmacro -%}
+
+{#- OUT[C,H,W] = IN[C,H,W] (op) WT[C]: per-channel bias, BN sub/mul/add. -#}
+{% macro chan_op(name, IN, WT, OUT, C, H, W) %}
+  - name: {{name}}
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{chw(C, H, W)}}}
+    - {name: {{WT}}, projection: {{pj({C: C|lower})}}}
+    - {name: {{OUT}}, projection: {{chw(C, H, W)}}, output: True}
+    renames: {input: {{IN}}, output: {{OUT}}, weight: {{WT}}}
+{% endmacro %}
+
+{#- OUT[C,H,W] = IN[C,H,W] + IN2[C,H,W] (elementwise, two activations). -#}
+{% macro add(name, IN, IN2, OUT, C, H, W) %}
+  - name: {{name}}
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{chw(C, H, W)}}}
+    - {name: {{IN2}}, projection: {{chw(C, H, W)}}}
+    - {name: {{OUT}}, projection: {{chw(C, H, W)}}, output: True}
+    renames: {input: {{IN}}, output: {{OUT}}, weight: {{IN2}}}
+{% endmacro %}
+
+{% macro relu(name, IN, OUT, C, H, W) %}
+  - name: {{name}}
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{chw(C, H, W)}}}
+    - {name: {{OUT}}, projection: {{chw(C, H, W)}}, output: True}
+    renames: {input: {{IN}}, output: {{OUT}}, weight: Nothing}
+{% endmacro %}
+
+{#- Zero padding by 1 on each side: OUT[C,PH,PW] = IN[C,ph-1,pw-1]. Rank bounds on
+    IN limit the iteration space to the interior; the border is implicitly zero. -#}
+{% macro pad(name, IN, OUT, C, H, W, PH, PW) %}
+  - name: {{name}}
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{pj({C: C|lower, H: PH|lower ~ " - 1", W: PW|lower ~ " - 1"})}}}
+    - {name: {{OUT}}, projection: {{chw(C, PH, PW)}}, output: True}
+    renames: {input: {{IN}}, output: {{OUT}}, weight: Nothing}
+    is_copy_operation: True
+{% endmacro %}
+
+{#- 3x3 stride-1 conv on an already padded input:
+    OUT[CO,H,W] = IN[CI,h+kh,w+kw] * K[CO,CI,KH,KW]. -#}
+{% macro conv_mul(name, IN, K, OUT, CI, CO, H, W, PH, PW) %}
+  - name: {{name}}
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{pj({CI: CI|lower, PH: H|lower ~ " + kh", PW: W|lower ~ " + kw"})}}}
+    - {name: {{K}}, projection: {{pj({CO: CO|lower, CI: CI|lower, "KH": "kh", "KW": "kw"})}}}
+    - {name: {{OUT}}, projection: {{chw(CO, H, W)}}, output: True}
+    renames: {input: {{IN}}, output: {{OUT}}, weight: {{K}}}
+{% endmacro %}
+
+{#- 1x1 conv / FC applied per pixel: OUT[CO,H,W] = IN[CI,H,W] * K[CO,CI]. -#}
+{% macro conv1x1(name, IN, K, OUT, CI, CO, H, W) %}
+  - name: {{name}}
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{chw(CI, H, W)}}}
+    - {name: {{K}}, projection: {{pj({CO: CO|lower, CI: CI|lower})}}}
+    - {name: {{OUT}}, projection: {{chw(CO, H, W)}}, output: True}
+    renames: {input: {{IN}}, output: {{OUT}}, weight: {{K}}}
+{% endmacro %}
+
+{#- Eval-mode BatchNorm, BS = GAMMA / sqrt(VAR + eps) precomputed:
+    OUT = ((IN - MU) * BS) + BETA. Index i distinguishes the two BNs of a DoubleConv. -#}
+{% macro batchnorm(p, i, IN, OUT, C, H, W) %}
+{{ chan_op(p ~ "Conv" ~ i ~ "BNSub", IN, p ~ "MU" ~ i, p ~ "BN" ~ i ~ "Sub", C, H, W) }}
+{{ chan_op(p ~ "Conv" ~ i ~ "BNMul", p ~ "BN" ~ i ~ "Sub", p ~ "BS" ~ i, p ~ "BN" ~ i ~ "Mul", C, H, W) }}
+{{ chan_op(p ~ "Conv" ~ i ~ "BNAdd", p ~ "BN" ~ i ~ "Mul", p ~ "BETA" ~ i, p ~ "BN" ~ i ~ "Add", C, H, W) }}
+{% endmacro %}
+
+{#- Bias, then BatchNorm, then ReLU, starting from conv i's pre-bias result p~"C{i}M". -#}
+{% macro conv_tail(p, i, OUT, C, H, W) %}
+{{ chan_op(p ~ "Conv" ~ i ~ "Bias", p ~ "C" ~ i ~ "M", p ~ "KB" ~ i, p ~ "C" ~ i, C, H, W) }}
+{{ batchnorm(p, i, p ~ "C" ~ i, p ~ "BN" ~ i ~ "Add", C, H, W) }}
+{{ relu(p ~ "Conv" ~ i ~ "ReLU", p ~ "BN" ~ i ~ "Add", OUT, C, H, W) }}
+{% endmacro %}
+
+{#- One "same" 3x3 conv, then BatchNorm, then ReLU. -#}
+{% macro conv_bn_relu(p, i, IN, OUT, CI, CO, H, W, PH, PW) %}
+{{ pad(p ~ "Conv" ~ i ~ "Pad", IN, p ~ "P" ~ IN|replace(p, "", 1), CI, H, W, PH, PW) }}
+{{ conv_mul(p ~ "Conv" ~ i ~ "Mul", p ~ "P" ~ IN|replace(p, "", 1), p ~ "K" ~ i, p ~ "C" ~ i ~ "M", CI, CO, H, W, PH, PW) }}
+{{ conv_tail(p, i, OUT, CO, H, W) }}
+{% endmacro %}
+
+{#- DoubleConv(IN[CI,H,W]) -> OUT[CO,H,W], mid channel rank CM.
+
+    IN can also be a list of tensors, with CI the matching list of channel ranks, to
+    take DoubleConv(concat(IN[0], IN[1], ...)) along channels. accelforge doesn't
+    allow a tensor to have two producers, so the concat is never built. Conv 0 is
+    linear in its input channels, so each piece gets its own pad and conv with its
+    own slice of K0, and the partial sums are added before the bias:
+        C0M = conv(IN[0], K0{SUF[0]}) + conv(IN[1], K0{SUF[1]})
+    SUF names the pieces' einsums, weights, and partial sums (default: 0, 1, ...).
+    Everything after the add is the same as with a single input. -#}
+{% macro double_conv(p, IN, OUT, CI, CM, CO, H, W, PH, PW, SUF=none) %}
+{% if IN is string %}
+{{ conv_bn_relu(p, 0, IN, p ~ "R0", CI, CM, H, W, PH, PW) }}
+{% else %}
+{% set SUF = SUF if SUF is not none else range(IN|length)|map("string")|list %}
+{% assert IN|length == 2 and CI|length == 2 and SUF|length == 2, "double_conv: a concatenated input must have exactly 2 pieces (only a 2-way add is emitted)." %}
+{% for i in range(2) %}
+{{ pad(p ~ "Conv0Pad" ~ SUF[i], IN[i], p ~ "P" ~ IN[i]|replace(p, "", 1), CI[i], H, W, PH, PW) }}
+{% endfor %}
+{% for i in range(2) %}
+{{ conv_mul(p ~ "Conv0Mul" ~ SUF[i], p ~ "P" ~ IN[i]|replace(p, "", 1), p ~ "K0" ~ SUF[i], p ~ "C0M" ~ SUF[i], CI[i], CM, H, W, PH, PW) }}
+{% endfor %}
+{{ add(p ~ "Conv0Cat", p ~ "C0M" ~ SUF[0], p ~ "C0M" ~ SUF[1], p ~ "C0M", CM, H, W) }}
+{{ conv_tail(p, 0, p ~ "R0", CM, H, W) }}
+{% endif %}
+{{ conv_bn_relu(p, 1, p ~ "R0", OUT, CM, CO, H, W, PH, PW) }}
+{% endmacro %}
+
+{#- 2x2 stride-2 max pool: OUT[C,HD,WD] = max_{kh,kw} IN[C, 2hd+kh, 2wd+kw]. -#}
+{% macro max_pool(name, IN, OUT, C, H, W, HD, WD) %}
+  - name: {{name}}
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{pj({C: C|lower, H: "2 * " ~ HD|lower ~ " + pkh", W: "2 * " ~ WD|lower ~ " + pkw"})}}}
+    - {name: {{OUT}}, projection: {{chw(C, HD, WD)}}, output: True}
+    renames: {input: {{IN}}, output: {{OUT}}, weight: Nothing}
+    iteration_space_shape: [0 <= pkh < 2, 0 <= pkw < 2]
+{% endmacro %}
+
+{#- Down(IN[CI,H,W]) -> OUT[CO,HD,WD]: max pool, then DoubleConv on the lower level. -#}
+{% macro down(p, IN, OUT, CI, CM, CO, H, W, HD, WD, PHD, PWD) %}
+{{ max_pool(p ~ "MaxPool", IN, p ~ "MP", CI, H, W, HD, WD) }}
+{{ double_conv(p, p ~ "MP", OUT, CI, CM, CO, HD, WD, PHD, PWD) }}
+{% endmacro %}
+
+{#- Up(IN[CI,H,W], SK[CS,HU,WU]) -> OUT[CO,HU,WU].
+    Transposed conv (2x2, stride 2): CT[CU, 2h+kh, 2w+kw] = IN[CI,h,w] * KT[CI,CU,KH,KW] + KTB.
+    Then DoubleConv(concat(SK, CT)); double_conv splits conv 0 into
+    conv(SK, K0S) + conv(CT, K0U), where K0S and K0U are the K0 slices for the SK
+    and CT channels. -#}
+{% macro up(p, IN, SK, OUT, CI, CS, CU, CM, CO, H, W, HU, WU, PHU, PWU) %}
+  - name: {{p}}TConvMul
+    tensor_accesses:
+    - {name: {{IN}}, projection: {{chw(CI, H, W)}}}
+    - {name: {{p}}KT, projection: {{pj({CI: CI|lower, CU: CU|lower, "TKH": "tkh", "TKW": "tkw"})}}}
+    - {name: {{p}}CTM, projection: {{pj({CU: CU|lower, HU: "2 * " ~ H|lower ~ " + tkh", WU: "2 * " ~ W|lower ~ " + tkw"})}}, output: True}
+    renames: {input: {{IN}}, output: {{p}}CTM, weight: {{p}}KT}
+{{ chan_op(p ~ "TConvBias", p ~ "CTM", p ~ "KTB", p ~ "CT", CU, HU, WU) }}
+{{ double_conv(p, [SK, p ~ "CT"], OUT, [CS, CU], CM, CO, HU, WU, PHU, PWU, SUF=["S", "U"]) }}
+{% endmacro %}
+
+{#- OutConv(IN[CI,H,W]) -> OUT[CO,H,W]: 1x1 conv plus bias. -#}
+{% macro out_conv(p, IN, OUT, CI, CO, H, W) %}
+{{ conv1x1(p ~ "Mul", IN, p ~ "K", p ~ "M", CI, CO, H, W) }}
+{{ chan_op(p ~ "Bias", p ~ "M", p ~ "KB", OUT, CO, H, W) }}
+{% endmacro %}

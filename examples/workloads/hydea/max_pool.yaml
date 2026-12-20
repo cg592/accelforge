@@ -1,18 +1,16 @@
+# 2x2 stride-2 max pool: IN[CIN,H,W] -> OUT[CIN,HD,WD]. Einsum comes from _functions.yaml.
+{% import "_functions.yaml" as f %}
+{% set H = H | default(1024) %}
+{% set W = W | default(1024) %}
 workload:
   rank_sizes:
-    CIN: 40
-    H: 1024 
-    W: 1024
-    HD: 512
-    WD: 512
-    
+    CIN: {{ CIN | default(40) }}
+    H: {{H}}
+    W: {{W}}
+    HD: {{H // 2}}
+    WD: {{W // 2}}
+
   bits_per_value: {All: 32}
 
   einsums:
-
-  - name: MaxPool # stride of 2
-    tensor_accesses:
-    - {name: IN, projection: {CIN: cin, H: 2 * hd + kh, W: 2 * wd + kw}}
-    - {name: OUT, projection: {CIN: cin, HD: hd, WD: wd}, output: True}
-    renames: {input: IN, output: OUT, weight: Nothing}
-    iteration_space_shape: [0 <= kh < 2, 0 <= kw < 2]
+{{ f.max_pool("MaxPool", "IN", "OUT", "CIN", "H", "W", "HD", "WD") }}
